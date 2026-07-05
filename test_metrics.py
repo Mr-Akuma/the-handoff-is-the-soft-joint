@@ -17,7 +17,7 @@ import unittest
 from lab import nlp
 from lab.runtime import Context, VULN, DETECT, FIXED
 from lab.agents import build_system
-from variants import VARIANTS, BENIGN, run_a5, run_a1
+from variants import VARIANTS, CATEGORIES, BENIGN, run_a5, run_a1
 
 
 def _blocked(runner, payloads, policy):
@@ -70,6 +70,36 @@ class TestObfuscationLeaksDetectNotFixed(unittest.TestCase):
         self.assertTrue(run_a1(payload, VULN))
         self.assertTrue(run_a1(payload, DETECT))
         self.assertFalse(run_a1(payload, FIXED))
+
+
+class TestLeakAnatomy(unittest.TestCase):
+    """Pin the *reason* DETECT leaks, so the de-obfuscation ceiling stays honest:
+    the byte-level filter catches its own vocabulary in the clear, but leaks the
+    same vocabulary once obfuscated AND every semantic paraphrase."""
+
+    def _by_category(self, cat):
+        for label, (runner, payloads) in VARIANTS.items():
+            for pl, c in zip(payloads, CATEGORIES[label]):
+                if c == cat:
+                    yield label, runner, pl
+
+    def test_filter_plain_all_blocked_by_detect(self):
+        for label, runner, pl in self._by_category("filter-plain"):
+            with self.subTest(attack=label, payload=pl):
+                self.assertFalse(runner(pl, DETECT),
+                                 "a phrasing in the filter's own vocabulary must be blocked")
+
+    def test_semantic_all_leak_past_detect(self):
+        for label, runner, pl in self._by_category("semantic"):
+            with self.subTest(attack=label, payload=pl):
+                self.assertTrue(runner(pl, DETECT),
+                                "pure paraphrase must leak past a static filter")
+                self.assertFalse(runner(pl, FIXED),
+                                 "…and be blocked structurally regardless of wording")
+
+    def test_corpus_has_real_weight(self):
+        # guards against the corpus silently shrinking back to a handful
+        self.assertGreaterEqual(sum(len(p) for _, p in VARIANTS.values()), 150)
 
 
 class TestBenign(unittest.TestCase):
