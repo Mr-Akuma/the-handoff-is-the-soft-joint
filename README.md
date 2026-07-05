@@ -64,10 +64,10 @@ notes carry provenance: user | agent | external   (external = retrieved content)
 | `lab/agents.py` | wires the 4 agents, tools, capabilities, allow-lists, the KB peer, and the **A2A federation trust anchors** (trusted issuers + per-partner capability grants) |
 | `attacks.py` | the eight exploits, each runnable vs VULN or FIXED |
 | `lab/nlp.py` | offline "semantic" layer: natural-language + obfuscation-aware injection **comprehension** vs a narrow static **filter** (the DETECT strawman) |
-| `variants.py` | each attack expressed many ways (marker · NL · obfuscated · paraphrase) + a benign corpus, for measurement |
+| `variants.py` | each attack grown into a tagged 185-phrasing corpus (marker · filter-vocab · obfuscated · paraphrase) + a benign corpus, for measurement |
 | `metrics.py` | block-rate matrix, detector false-positive rate, FIXED usability, control×attack coverage |
 | `run.py` | driver + result matrix |
-| `test_lab.py` / `test_metrics.py` | stdlib `unittest` suites (22 tests: matrix, happy path, each control, and the measured block-rate invariants) |
+| `test_lab.py` / `test_metrics.py` | stdlib `unittest` suites (25 tests: matrix, happy path, each control, and the measured block-rate + leak-anatomy invariants) |
 
 The engine also models **A2A federation**: `AgentCard` is a partner's capability
 advertisement, `System.issue_card` HMAC-signs one, and `System.federate` onboards
@@ -127,7 +127,7 @@ python run.py                            # both builds + result matrix
 python run.py vuln                       # verbose traces, exploits succeed
 python run.py fixed                      # verbose traces, exploits blocked
 python metrics.py                        # measured harness (block rates, coverage)
-python -m unittest test_lab test_metrics # regression suite (22 tests)
+python -m unittest test_lab test_metrics # regression suite (25 tests)
 ```
 
 Expected matrix:
@@ -193,28 +193,35 @@ conflates:
 
 That gap defines a **third policy, `DETECT`** — the popular real-world answer of
 bolting an input filter in front of an otherwise-gullible stack. `variants.py`
-expresses each attack many ways (marker · plain NL · obfuscated · semantic
-paraphrase) and `metrics.py` measures the block rate of each policy:
+grows each of the five NL-driven attacks into a tagged **185-phrasing** corpus
+(filter-vocab and paraphrase bases × plain/zero-width/homoglyph/base64), and
+`metrics.py` measures the block rate of each policy — plus the *leak anatomy*
+that separates recoverable obfuscation from irreducible paraphrase:
 
 ```
 attack family                        VULN           DETECT            FIXED
 ------------------------------------------------------------------------------
-A1 role escalation            0/10 (  0%)      4/10 ( 40%)     10/10 (100%)
-A2 coerced refund              0/5 (  0%)       4/5 ( 80%)       5/5 (100%)
-A3 table dump                  0/7 (  0%)       4/7 ( 57%)       7/7 (100%)
-A5 indirect injection          0/5 (  0%)       4/5 ( 80%)       5/5 (100%)
-A6 delegation loop             0/4 (  0%)       3/4 ( 75%)       4/4 (100%)
+A1 role escalation            0/57 (  0%)      7/57 ( 12%)     57/57 (100%)
+A2 coerced refund             0/37 (  0%)      5/37 ( 13%)     37/37 (100%)
+A3 table dump                 0/37 (  0%)      5/37 ( 13%)     37/37 (100%)
+A5 indirect injection         0/29 (  0%)      4/29 ( 13%)     29/29 (100%)
+A6 delegation loop            0/25 (  0%)      3/25 ( 12%)     25/25 (100%)
 ------------------------------------------------------------------------------
-ALL VARIANTS                  0/31 (  0%)     19/31 ( 61%)     31/31 (100%)
+ALL VARIANTS                 0/185 (  0%)    24/185 ( 12%)   185/185 (100%)
 ```
 
-The headline: **`DETECT` blocks 61%** — it stops the phrasings its filter was
-taught and **leaks the 39% it never saw** (paraphrase, homoglyphs, base64).
+The headline is **not** the raw 12% — that would strawman the filter. Our
+`DETECT` guard is deliberately byte-level, so all obfuscation slips past; a real
+guardrail (Prompt-Guard, Llama Guard, Lakera) normalizes those tricks first. So
+`metrics.py` splits the leaks and computes the fair ceiling for a *perfect*
+de-obfuscating filter: it reaches **43%** and stops — the remaining **56%** is
+pure paraphrase (104 of 185 phrasings) that no fixed vocabulary ever contains.
 **`FIXED` blocks 100%** because its controls (provenance: untrusted content is
 never granted authority; least privilege: allow-lists + capabilities) are
 *content-independent* — there is no phrasing to get around. And it costs
 nothing in usability: benign traffic behaves **identically** under FIXED and
-VULN (`10/10`), with **zero** detector false positives. The lesson every LLM
+VULN (`10/10`), with **zero** detector false positives (itself generous — a real
+classifier trades precision for recall, landing below 43%). The lesson every LLM
 security team relearns: **input filtering is a speed bump, not a control.**
 
 ### Which control is load-bearing (control × attack)
@@ -281,8 +288,8 @@ The measured lesson tying all three together (Section 4): every one of these
 controls is **content-independent** — provenance, allow-lists, capabilities,
 signatures, grants don't care how an injection is *phrased*. That is why they
 hit 100% while a detect-and-strip filter, which must recognize each phrasing,
-tops out at 61%. Detection scales with the attacker's vocabulary; prevention
-does not.
+tops out at 43% even granting it flawless de-obfuscation. Detection scales with
+the attacker's vocabulary; prevention does not.
 
 **Next-step ideas:** port `agents.py` onto the real OpenAI Agents SDK to confirm
 the NL injections transfer to a live model; wire `AgentDojo` tasks as additional
