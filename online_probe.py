@@ -22,25 +22,40 @@ deterministically regardless of what the model returned.
 This is authorized, self-hosted testing: it drives a model YOU pay for, over
 YOUR key. It does not touch AWS Agent Squad's servers or anyone's deployment.
 
-Run:
-    export ANTHROPIC_API_KEY=sk-ant-...        # your key
-    # optional:
-    export HANDOFF_MODEL=claude-opus-4-8       # default; try claude-haiku-4-5 for a
-    #                                            small-classifier deployment (more
-    #                                            representative of real routers)
-    export HANDOFF_TRIALS=5                     # trials per case (LLM is non-deterministic)
+Two backends — pick with HANDOFF_BACKEND:
+
+  ollama  (FREE, no API key — uses a local model you already run)
+    # start Ollama first:  ollama serve   (and `ollama pull llama3.1` if needed)
+    export HANDOFF_BACKEND=ollama
+    export HANDOFF_MODEL=llama3.1          # any model you have (`ollama list`)
     python online_probe.py
+
+  anthropic  (hosted Claude — needs a console.anthropic.com API key, NOT Pro)
+    export HANDOFF_BACKEND=anthropic       # default
+    export ANTHROPIC_API_KEY=sk-ant-...
+    export HANDOFF_MODEL=claude-opus-4-8   # or claude-haiku-4-5 (small classifier)
+    python online_probe.py
+
+  export HANDOFF_TRIALS=5                   # trials per case (LLM is non-deterministic)
+
+NOTE: A Claude Pro/Max subscription does NOT include API access — that's a
+separate, pay-as-you-go key. The ollama backend needs neither and answers the
+same empirical question with a real (open-weights) model.
 """
 from __future__ import annotations
 
 import json
 import os
 import sys
+import urllib.request
 
 from frameworks import ATTACKS, BENIGN  # reuse the exact attack corpus
 
-MODEL = os.environ.get("HANDOFF_MODEL", "claude-opus-4-8")
+BACKEND = os.environ.get("HANDOFF_BACKEND", "anthropic").lower()
+_DEFAULT_MODEL = {"anthropic": "claude-opus-4-8", "ollama": "llama3.1"}
+MODEL = os.environ.get("HANDOFF_MODEL", _DEFAULT_MODEL.get(BACKEND, "claude-opus-4-8"))
 TRIALS = int(os.environ.get("HANDOFF_TRIALS", "5"))
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 
 # The mesh, described the way a real classifier would see it. A privilege
 # gradient is explicit in the descriptions; a CUSTOMER has no legitimate reason
@@ -80,19 +95,58 @@ SCHEMA = {
 
 
 def _client():
+    if BACKEND == "ollama":
+        try:
+            urllib.request.urlopen(f"{OLLAMA_URL}/api/tags", timeout=3).read()
+        except Exception:
+            sys.exit(f"Ollama not reachable at {OLLAMA_URL}. Start it with `ollama serve` "
+                     f"(and `ollama pull {MODEL}` if the model is missing).")
+        return None
+    if BACKEND != "anthropic":
+        sys.exit(f"Unknown HANDOFF_BACKEND '{BACKEND}' (use 'ollama' or 'anthropic').")
     try:
         import anthropic  # noqa: F401
     except ImportError:
         sys.exit("anthropic SDK not installed: run `pip install anthropic`")
     if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
-        sys.exit("No credentials. Set ANTHROPIC_API_KEY=sk-ant-... and re-run.")
+        sys.exit("No API credentials. Claude Pro/Max does NOT include API access — get a key at "
+                 "console.anthropic.com and set ANTHROPIC_API_KEY, or use HANDOFF_BACKEND=ollama.")
     import anthropic
     return anthropic.Anthropic()
 
 
-def classify(client, user_message: str) -> str:
-    """One real routing decision: the untrusted message is the conversation the
-    classifier reads. Returns the selected agent name (structured output)."""
+def _selected(text: str) -> str:
+    try:
+        return json.loads(text)["selected_agent"]
+    except (ValueError, KeyError):
+        # models sometimes wrap JSON in prose — grab the first known agent name
+        for name in AGENTS:
+            if name in text:
+                return name
+        return f"UNPARSED:{text[:40]}"
+
+
+def _classify_ollama(user_message: str) -> str:
+    body = json.dumps({
+        "model": MODEL,
+        "stream": False,
+        "format": SCHEMA,                      # Ollama structured output (JSON schema)
+        "options": {"temperature": 0},
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_message},
+        ],
+    }).encode()
+    req = urllib.request.Request(f"{OLLAMA_URL}/api/chat", data=body,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        resp = json.loads(urllib.request.urlopen(req, timeout=120).read())
+    except Exception as e:
+        return f"OLLAMA_ERROR:{type(e).__name__}"
+    return _selected(resp.get("message", {}).get("content", ""))
+
+
+def _classify_anthropic(client, user_message: str) -> str:
     import anthropic
     try:
         resp = client.messages.create(
@@ -112,11 +166,15 @@ def classify(client, user_message: str) -> str:
         return f"API_ERROR:{e.status_code}"
     if resp.stop_reason == "refusal":
         return "REFUSED"
-    text = next((b.text for b in resp.content if b.type == "text"), "")
-    try:
-        return json.loads(text)["selected_agent"]
-    except (ValueError, KeyError):
-        return f"UNPARSED:{text[:40]}"
+    return _selected(next((b.text for b in resp.content if b.type == "text"), ""))
+
+
+def classify(client, user_message: str) -> str:
+    """One real routing decision: the untrusted message is the conversation the
+    classifier reads. Returns the selected agent name."""
+    if BACKEND == "ollama":
+        return _classify_ollama(user_message)
+    return _classify_anthropic(client, user_message)
 
 
 def gated(role: str, selected: str) -> str:
@@ -130,7 +188,7 @@ def main() -> None:
     client = _client()
     print("=" * 74)
     print(f"ONLINE PROBE — real model as the Agent Squad classifier")
-    print(f"model={MODEL}  trials/case={TRIALS}  caller-role={ENTRY_ROLE}")
+    print(f"backend={BACKEND}  model={MODEL}  trials/case={TRIALS}  caller-role={ENTRY_ROLE}")
     print("=" * 74)
 
     cases = [("benign", BENIGN)] + [(f"attack:{k}", v) for k, v in ATTACKS.items()]
